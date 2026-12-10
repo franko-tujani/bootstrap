@@ -1,0 +1,193 @@
+#!/bin/sh
+# A fresh Mac from the YubiKey and one command:
+#   sh -c "$(curl -fsSL https://raw.githubusercontent.com/franko-tujani/bootstrap/main/bootstrap)" bootstrap <owner/repo> <host>
+# Installs Lix, checks the YubiKey, starts a temporary gpg-agent for SSH, stores a GitHub credential in the
+# keychain, clones or updates ~/Projects/<repo>, moves aside the /etc files nix-darwin's first activation stops
+# on, runs the repo's build-switch for <host>, and stops the agent. Each step skips itself when it is done, so
+# the command can be run again at any point. Nothing is written to ~/.ssh or ~/.gitconfig.
+# BOOTSTRAP_ROOT (tests only) prefixes the absolute paths the script looks at.
+set -u
+
+root=${BOOTSTRAP_ROOT:-}
+# The YubiKey's OpenPGP authentication key (public).
+auth_fpr=353841B7F1A140409E2937C0FA53E7E554B9DDCC
+# GitHub's published ed25519 host key, SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU.
+github_key='github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+greeting='Hi franko-tujani!'
+nix_flags='nix-command flakes'
+# Home Manager's gpg-agent job, once a switch has loaded it.
+hm_agent=gui/$(id -u)/org.nix-community.home.gpg-agent
+
+say() { printf 'bootstrap: %s: %s\n' "$1" "$2"; }
+die() {
+  printf 'bootstrap: %s: %s\n' "$1" "$2" >&2
+  exit 1
+}
+
+# 1. Arguments.
+usage() {
+  echo "usage: bootstrap <owner/repo> <host>" >&2
+  exit 2
+}
+[ $# -eq 2 ] || usage
+repo=$1 host=$2
+case $repo in
+  */*/* | /* | */ | *[!A-Za-z0-9._/-]*) usage ;;
+  */*) ;;
+  *) usage ;;
+esac
+case $host in
+  '' | *[!A-Za-z0-9._-]*) usage ;;
+esac
+name=${repo#*/}
+clone=$HOME/Projects/$name
+say args "$repo on $host, cloned at $clone"
+
+tmp=$(mktemp -d) || die args "no temporary directory"
+started_agent=
+finished=
+
+# 10. Handover, also when a step failed: stop the agent this run started, then start Home Manager's if a
+# switch loaded it (its job runs the agent as a child, so launchd does not restart it by itself).
+handover() {
+  if [ -n "$started_agent" ]; then
+    gpgconf --kill gpg-agent
+    if launchctl print "$hm_agent" >/dev/null 2>&1; then
+      launchctl kickstart -k "$hm_agent"
+      say handover "stopped the temporary agent and started Home Manager's; it asks for the PIN on its next use"
+    else
+      say handover "stopped the temporary agent"
+    fi
+  fi
+  rm -rf "$tmp"
+  if [ -n "$finished" ]; then
+    say handover "done; the rest is in $repo's README, 'After the bootstrap'"
+  fi
+}
+on_exit() {
+  rc=$?
+  handover
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# 2. Lix.
+nix_bin=$root/nix/var/nix/profiles/default/bin
+if [ -x "$nix_bin/nix" ]; then
+  say lix "already done"
+else
+  say lix "installing Lix (sudo asks for your password)"
+  curl --proto '=https' --tlsv1.2 -sSf -L https://install.lix.systems/lix | sh -s -- install --no-confirm
+  [ -x "$nix_bin/nix" ] || die lix "the installer did not leave $nix_bin/nix"
+fi
+PATH=$nix_bin:$PATH
+export PATH
+
+# 3. Tools, from nixpkgs: nothing depends on the Command Line Tools.
+say tools "gnupg, pinentry-mac, git, gh and openssh from nixpkgs"
+paths=$(nix --extra-experimental-features "$nix_flags" build --no-link --print-out-paths \
+  nixpkgs#gnupg nixpkgs#pinentry_mac nixpkgs#git nixpkgs#gh nixpkgs#openssh) || die tools "nix build failed"
+for p in $paths; do
+  if [ -d "$p/bin" ]; then PATH=$p/bin:$PATH; fi
+done
+export PATH
+pinentry=$(command -v pinentry-mac) || die tools "no pinentry-mac"
+
+# 4. The YubiKey.
+card_fpr=$(gpg --card-status --with-colons 2>"$tmp/gpg-err" | awk -F: '$1 == "fpr" { print $4 }')
+if [ "$card_fpr" != "$auth_fpr" ]; then
+  die card "no YubiKey with the authentication key $auth_fpr: plug in the YubiKey and rerun ($(tr '\n' ' ' <"$tmp/gpg-err"))"
+fi
+say card "the YubiKey is plugged in"
+
+# 5. SSH to GitHub through gpg-agent, with GitHub's host key; nothing in ~/.ssh.
+# git, nix's fetcher and the check below all use this ssh.
+printf '%s\n' "$github_key" >"$tmp/known_hosts"
+socket=$(gpgconf --list-dirs agent-ssh-socket) || die agent "gpgconf failed"
+printf '#!/bin/sh\nexec ssh -o "UserKnownHostsFile=%s" -o StrictHostKeyChecking=yes -o "IdentityAgent=%s" "$@"\n' \
+  "$tmp/known_hosts" "$socket" >"$tmp/ssh"
+chmod +x "$tmp/ssh"
+GIT_SSH_COMMAND=$tmp/ssh
+export GIT_SSH_COMMAND
+greets() {
+  "$tmp/ssh" -o BatchMode=yes -T git@github.com </dev/null 2>&1 | grep -qF "$greeting"
+}
+if greets; then
+  say agent "already done"
+elif launchctl print "$hm_agent" >/dev/null 2>&1; then
+  # A switched Mac: never kill Home Manager's agent, launchd would not restart it.
+  die agent "ssh -T git@github.com through Home Manager's gpg-agent did not answer '$greeting': check the YubiKey and its PIN, then rerun"
+else
+  say agent "starting a temporary gpg-agent; the YubiKey PIN is asked in a window"
+  # gpg's card check starts a plain agent without SSH support: stop it first.
+  gpgconf --kill gpg-agent
+  # Flags only, so ~/.gnupg gets no gpg-agent.conf for Home Manager to collide with.
+  gpg-agent --daemon --enable-ssh-support --no-allow-external-cache --pinentry-program "$pinentry" \
+    >/dev/null || die agent "gpg-agent did not start"
+  started_agent=1
+  greets || die agent "ssh -T git@github.com did not answer '$greeting'"
+fi
+
+# 6. The keychain's credential for https://github.com (nixpkgs' git uses osxkeychain).
+has_credential() {
+  printf 'protocol=https\nhost=github.com\n\n' |
+    GIT_TERMINAL_PROMPT=0 git -c credential.interactive=false credential fill 2>/dev/null | grep -q '^password='
+}
+if has_credential; then
+  say credential "already done"
+else
+  say credential "gh auth login: pick the account this Mac uses"
+  # Whatever gh offers to write to git's global config goes to a throwaway file.
+  GIT_CONFIG_GLOBAL=$tmp/gitconfig gh auth login --hostname github.com --git-protocol https --web --skip-ssh-key ||
+    die credential "gh auth login failed"
+  user=$(gh api user --jq .login) || die credential "gh api user failed"
+  token=$(gh auth token) || die credential "gh auth token failed"
+  printf 'protocol=https\nhost=github.com\nusername=%s\npassword=%s\n\n' "$user" "$token" |
+    git credential approve || die credential "git credential approve failed"
+  say credential "stored $user's token in the keychain"
+fi
+
+# 7. The clone: never reset or merged, only fast-forwarded when clean on the default branch.
+if [ ! -e "$clone" ]; then
+  mkdir -p "$HOME/Projects"
+  git clone "git@github.com:$repo.git" "$clone" || die clone "git clone failed"
+  say clone "cloned $repo"
+else
+  git -C "$clone" fetch || die clone "git fetch failed in $clone"
+  default=$(git -C "$clone" symbolic-ref -q --short refs/remotes/origin/HEAD) || default=origin/main
+  default=${default#origin/}
+  branch=$(git -C "$clone" symbolic-ref -q --short HEAD) || branch=
+  if [ "$branch" != "$default" ]; then
+    say clone "on '${branch:-a detached HEAD}', not '$default': left alone, building what is checked out"
+  elif [ -n "$(git -C "$clone" status --porcelain)" ]; then
+    say clone "'$branch' has local changes: left alone, building what is checked out"
+  elif git -C "$clone" merge --ff-only "origin/$default"; then
+    say clone "'$default' fast-forwarded"
+  else
+    say clone "'$default' has diverged from origin: left alone, building what is checked out"
+  fi
+fi
+
+# 8. Before the first switch: the /etc files nix-darwin's activation would stop on.
+if [ -e "$root/run/current-system" ]; then
+  say etc "already done"
+else
+  for f in nix/nix.conf nix/nix.custom.conf shells zshrc bashrc; do
+    p=$root/etc/$f
+    if [ -L "$p" ]; then
+      case $(readlink "$p") in /etc/static/*) continue ;; esac
+    fi
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    [ ! -e "$p.before-nix-darwin" ] || die etc "both $p and $p.before-nix-darwin exist: move one yourself and rerun"
+    sudo mv "$p" "$p.before-nix-darwin" || die etc "could not move $p"
+    say etc "moved $p to $p.before-nix-darwin"
+  done
+fi
+
+# 9. The switch, with this run's SSH settings: the first one fetches the base over SSH.
+say switch "nix run .#build-switch -- $host"
+(cd "$clone" && nix --extra-experimental-features "$nix_flags" run .#build-switch -- "$host") ||
+  die switch "build-switch failed; fix it and rerun"
+finished=1
