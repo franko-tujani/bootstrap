@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# Tests for bootstrap: stub commands first on PATH log each call to the case's calls.log and answer from the
+# case's files. BOOTSTRAP_ROOT and HOME point into the case dir, so nothing outside it is read or written.
+#   test/run
+# The stubs' bodies are single-quoted on purpose: they expand when the stub runs.
+# shellcheck disable=SC2016
+# Case files: card (gpg's --card-status colon output; none: no card), greets (ssh greets without a new agent),
+# keychain (git's credential fill answers), branch (the clone's checked-out branch), dirty (git status output),
+# switch-rc (build-switch's exit code).
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+script=$here/bootstrap
+fpr=353841B7F1A140409E2937C0FA53E7E554B9DDCC
+
+failures=0
+fail() {
+  echo "FAIL $1: $2" >&2
+  failures=$((failures + 1))
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+stubs=$tmp/stubs
+tools=$tmp/tools/bin
+mkdir -p "$stubs" "$tools"
+
+# stub NAME BODY: a stub that logs "NAME args" to the case's calls.log, then runs BODY.
+stub() {
+  printf '#!%s\nset -eu\necho "%s $*" >>"$CASE/calls.log"\n%s\n' "$BASH" "$1" "$2" >"$stubs/$1"
+  chmod +x "$stubs/$1"
+}
+
+# The Lix installer: logs its arguments and leaves nix in the default profile.
+stub curl 'cat <<SCRIPT
+echo "lix-installer \$*" >>"$CASE/calls.log"
+mkdir -p "$BOOTSTRAP_ROOT/nix/var/nix/profiles/default/bin"
+ln -s "'"$stubs"'/nix" "$BOOTSTRAP_ROOT/nix/var/nix/profiles/default/bin/nix"
+SCRIPT'
+stub nix 'case "$*" in
+  *" build "*) echo "'"$tmp/tools"'" ;;
+  *" run .#build-switch "*)
+    echo "in $PWD" >>"$CASE/calls.log"
+    sh -c "$GIT_SSH_COMMAND -T git@github.com" 2>/dev/null || true
+    exit "$(cat "$CASE/switch-rc" 2>/dev/null || echo 0)" ;;
+  *) echo "unexpected nix call: $*" >&2; exit 1 ;;
+esac'
+stub gpg '[ -f "$CASE/card" ] || { echo "gpg: selecting card failed: No such device" >&2; exit 2; }
+cat "$CASE/card"'
+stub gpgconf 'case "$*" in
+  "--list-dirs agent-ssh-socket") echo "$HOME/.gnupg/S.gpg-agent.ssh" ;;
+  "--kill gpg-agent") rm -f "$CASE/agent" ;;
+  *) echo "unexpected gpgconf call: $*" >&2; exit 1 ;;
+esac'
+stub gpg-agent 'touch "$CASE/agent"'
+stub ssh 'for a in "$@"; do
+  case $a in UserKnownHostsFile=*) echo "known_hosts $(cat "${a#*=}")" >>"$CASE/calls.log" ;; esac
+done
+if [ -f "$CASE/greets" ] || [ -f "$CASE/agent" ]; then
+  echo "Hi franko-tujani! You'"'"'ve successfully authenticated, but GitHub does not provide shell access." >&2
+  exit 1
+fi
+echo "git@github.com: Permission denied (publickey)." >&2
+exit 255'
+stub gh 'case "$*" in
+  "auth login "*) printf "[credential]\n\thelper = gh\n" >>"${GIT_CONFIG_GLOBAL:-$HOME/.gitconfig}" ;;
+  "api user --jq .login") echo franko-tujani ;;
+  "auth token") echo test-token ;;
+  *) echo "unexpected gh call: $*" >&2; exit 1 ;;
+esac'
+stub git 'case "$*" in
+  *"credential fill"*) [ -f "$CASE/keychain" ] || exit 128; cat >/dev/null; cat "$CASE/keychain" ;;
+  *"credential approve"*) echo "stdin $(tr "\n" " ")" >>"$CASE/calls.log" ;;
+  "clone "*) mkdir -p "$3" ;;
+  *" fetch"*) ;;
+  *"symbolic-ref -q --short refs/remotes/origin/HEAD") echo origin/main ;;
+  *"symbolic-ref -q --short HEAD") cat "$CASE/branch" ;;
+  *"status --porcelain"*) cat "$CASE/dirty" 2>/dev/null || true ;;
+  *"merge --ff-only"*) ;;
+  *) echo "unexpected git call: $*" >&2; exit 1 ;;
+esac'
+stub sudo '"$@"'
+printf '#!%s\n' "$BASH" >"$tools/pinentry-mac"
+chmod +x "$tools/pinentry-mac"
+
+# setup NAME: a case dir with the right card and nothing else.
+setup() {
+  dir=$tmp/$1
+  mkdir -p "$dir/home" "$dir/root/etc"
+  : >"$dir/calls.log"
+  printf 'Reader:Yubico YubiKey:X:\nfpr:%s:%s:%s:\n' 1111111111111111111111111111111111111111 \
+    2222222222222222222222222222222222222222 "$fpr" >"$dir/card"
+}
+lix() {
+  mkdir -p "$dir/root/nix/var/nix/profiles/default/bin"
+  ln -s "$stubs/nix" "$dir/root/nix/var/nix/profiles/default/bin/nix"
+}
+clone() {
+  mkdir -p "$dir/home/Projects/dotfiles"
+  echo "${1:-main}" >"$dir/branch"
+}
+switched() { mkdir -p "$dir/root/run/current-system"; }
+keychain() { printf 'protocol=https\nhost=github.com\nusername=franko-tujani\npassword=secret\n' >"$dir/keychain"; }
+
+# run [ARGS...]: runs bootstrap on the case with acme/dotfiles myhost, or ARGS; sets rc, out, err, calls.
+run() {
+  [[ $# -gt 0 ]] || set -- acme/dotfiles myhost
+  run_args "$@"
+}
+# run_args [ARGS...]: runs bootstrap with exactly ARGS.
+run_args() {
+  rc=0
+  CASE=$dir BOOTSTRAP_ROOT=$dir/root HOME=$dir/home PATH="$stubs:/usr/bin:/bin" \
+    /bin/sh "$script" "$@" >"$dir/out" 2>"$dir/err" || rc=$?
+  out=$(<"$dir/out") err=$(<"$dir/err") calls=$(<"$dir/calls.log")
+}
+
+has() { grep -qE "$2" <<<"$calls" || fail "$1" "no call matching '$2' in: $calls"; }
+hasnt() { ! grep -qE "$2" <<<"$calls" || fail "$1" "a call matching '$2' in: $calls"; }
+ok() { [[ $rc -eq 0 ]] || fail "$1" "exit $rc: $err"; }
+# before NAME A B: the first call matching A comes before the last matching B.
+before() {
+  local a b
+  a=$(grep -nE "$2" <<<"$calls" | head -1 | cut -d: -f1)
+  b=$(grep -nE "$3" <<<"$calls" | tail -1 | cut -d: -f1)
+  [[ -n $a && -n $b && $a -lt $b ]] || fail "$1" "'$2' not before '$3' in: $calls"
+}
+
+test_usage() {
+  setup usage
+  for args in "" "a/b" "a/b c d" "nodash c" "a/b/c d"; do
+    # shellcheck disable=SC2086
+    run_args $args
+    [[ $rc -eq 2 && $err == *usage:* ]] || fail usage "args '$args': exit $rc, stderr '$err'"
+  done
+}
+
+test_all_done() {
+  setup all_done
+  lix
+  touch "$dir/greets"
+  keychain
+  clone
+  switched
+  run
+  ok all_done
+  hasnt all_done '^(curl|lix-installer) '
+  hasnt all_done '^gpg-agent '
+  hasnt all_done '^gh '
+  hasnt all_done '^sudo '
+  hasnt all_done '^gpgconf --kill'
+  has all_done '^git -C .*/home/Projects/dotfiles fetch'
+  has all_done '^git -C .*/home/Projects/dotfiles merge --ff-only origin/main'
+  has all_done "^nix --extra-experimental-features nix-command flakes run .#build-switch -- myhost$"
+  has all_done "^in $dir/home/Projects/dotfiles$"
+  [[ $out == *"already done"* ]] || fail all_done "no 'already done' in: $out"
+  [[ $out == *"After the bootstrap"* ]] || fail all_done "no handover line in: $out"
+}
+
+test_half_done_laptop() {
+  setup "${1:-half_done_laptop}"
+  lix
+  clone
+  echo plain >"$dir/root/etc/shells"
+  mkdir -p "$dir/root/etc/static"
+  ln -s /etc/static/zshrc "$dir/root/etc/zshrc"
+  run
+  ok half_done_laptop
+  has half_done_laptop "^gpg-agent --daemon --enable-ssh-support --no-allow-external-cache --pinentry-program $tmp/tools/bin/pinentry-mac$"
+  before half_done_laptop '^gpgconf --kill gpg-agent' '^gpg-agent --daemon'
+  has half_done_laptop '^gh auth login --hostname github.com --git-protocol https --web --skip-ssh-key$'
+  has half_done_laptop '^stdin protocol=https host=github.com username=franko-tujani password=test-token '
+  has half_done_laptop "^sudo mv $dir/root/etc/shells $dir/root/etc/shells.before-nix-darwin$"
+  hasnt half_done_laptop '^sudo mv .*zshrc'
+  ssh_call="^ssh -o UserKnownHostsFile=[^ ]*/known_hosts -o StrictHostKeyChecking=yes -o IdentityAgent=$dir/home/.gnupg/S.gpg-agent.ssh "
+  has half_done_laptop "$ssh_call.*-T git@github.com$"
+  has half_done_laptop '^known_hosts github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl$'
+  # The switch fetches the base over SSH with the same settings.
+  sed -n '/run .#build-switch/,$p' <<<"$calls" | grep -qE "$ssh_call" ||
+    fail half_done_laptop "the switch's ssh has no known_hosts or agent: $calls"
+  [[ -f $dir/root/etc/shells.before-nix-darwin && ! -e $dir/root/etc/shells ]] || fail half_done_laptop "shells not moved"
+  has half_done_laptop '^git -C .* fetch'
+  has half_done_laptop '^git -C .* merge --ff-only origin/main'
+  before half_done_laptop 'run .#build-switch' '^gpgconf --kill gpg-agent$'
+  [[ $(grep -c '^gpgconf --kill gpg-agent' <<<"$calls") -eq 2 ]] || fail half_done_laptop "agent not stopped after the switch: $calls"
+  [[ ! -e $dir/agent ]] || fail half_done_laptop "temporary agent left running"
+}
+
+test_fresh_mac() {
+  setup fresh_mac
+  run
+  ok fresh_mac
+  has fresh_mac "^curl --proto =https --tlsv1.2 -sSf -L https://install.lix.systems/lix$"
+  has fresh_mac '^lix-installer install --no-confirm$'
+  has fresh_mac "^git clone git@github.com:acme/dotfiles.git $dir/home/Projects/dotfiles$"
+  hasnt fresh_mac ' fetch'
+  has fresh_mac 'run .#build-switch -- myhost'
+}
+
+test_clone_dirty() {
+  setup clone_dirty
+  lix
+  touch "$dir/greets"
+  keychain
+  clone
+  switched
+  echo ' M flake.nix' >"$dir/dirty"
+  run
+  ok clone_dirty
+  hasnt clone_dirty 'merge'
+  [[ $out == *"left alone"* ]] || fail clone_dirty "no 'left alone' in: $out"
+  has clone_dirty 'run .#build-switch -- myhost'
+}
+
+test_clone_other_branch() {
+  setup clone_other_branch
+  lix
+  touch "$dir/greets"
+  keychain
+  clone feature
+  switched
+  run
+  ok clone_other_branch
+  hasnt clone_other_branch 'merge'
+  [[ $out == *"feature"*"left alone"* ]] || fail clone_other_branch "no 'feature ... left alone' in: $out"
+}
+
+# no_card NAME: the run stops at the card step, before any clone, login or switch.
+no_card() {
+  run
+  [[ $rc -eq 1 ]] || fail "$1" "exit $rc"
+  [[ $err == *"bootstrap: card:"*YubiKey* ]] || fail "$1" "stderr '$err'"
+  hasnt "$1" '^git clone'
+  hasnt "$1" '^gh '
+  hasnt "$1" 'build-switch'
+}
+
+test_card_missing() {
+  setup card_missing
+  lix
+  rm "$dir/card"
+  no_card card_missing
+}
+
+test_card_wrong() {
+  setup card_wrong
+  lix
+  printf 'fpr:%s:%s:%s:\n' "$fpr" "$fpr" 4444444444444444444444444444444444444444 >"$dir/card"
+  no_card card_wrong
+}
+
+test_no_gitconfig_left() {
+  test_half_done_laptop no_gitconfig_left
+  has no_gitconfig_left '^gh auth login'
+  [[ ! -e $dir/home/.gitconfig ]] || fail no_gitconfig_left "$dir/home/.gitconfig: $(<"$dir/home/.gitconfig")"
+}
+
+test_switch_fails() {
+  setup switch_fails
+  lix
+  keychain
+  clone
+  switched
+  echo 1 >"$dir/switch-rc"
+  run
+  [[ $rc -eq 1 ]] || fail switch_fails "exit $rc"
+  [[ $err == *"bootstrap: switch:"* ]] || fail switch_fails "stderr '$err'"
+  [[ $out != *"After the bootstrap"* ]] || fail switch_fails "says done: $out"
+  before switch_fails 'run .#build-switch' '^gpgconf --kill gpg-agent$'
+  [[ ! -e $dir/agent ]] || fail switch_fails "temporary agent left running"
+}
+
+test_nothing_in_ssh() {
+  test_half_done_laptop nothing_in_ssh
+  [[ ! -e $dir/home/.ssh ]] || fail nothing_in_ssh "$dir/home/.ssh exists"
+}
+
+# A backup from an earlier run is never overwritten: the run stops instead.
+test_etc_backup_exists() {
+  setup etc_backup_exists
+  lix
+  touch "$dir/greets"
+  keychain
+  clone
+  echo plain >"$dir/root/etc/shells"
+  echo older >"$dir/root/etc/shells.before-nix-darwin"
+  run
+  [[ $rc -eq 1 && $err == *"bootstrap: etc:"* ]] || fail etc_backup_exists "exit $rc, stderr '$err'"
+  [[ $(<"$dir/root/etc/shells.before-nix-darwin") == older ]] || fail etc_backup_exists "backup overwritten"
+  hasnt etc_backup_exists 'build-switch'
+}
+
+for t in usage all_done half_done_laptop fresh_mac clone_dirty clone_other_branch card_missing card_wrong \
+  no_gitconfig_left switch_fails nothing_in_ssh etc_backup_exists; do
+  before_failures=$failures
+  "test_$t"
+  [[ $failures -ne $before_failures ]] || echo "ok $t"
+done
+
+if [[ $failures -gt 0 ]]; then
+  echo "$failures failure(s)" >&2
+  exit 1
+fi
+echo "all passed"
