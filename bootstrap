@@ -15,6 +15,8 @@ auth_fpr=353841B7F1A140409E2937C0FA53E7E554B9DDCC
 github_key='github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
 greeting='Hi franko-tujani!'
 nix_flags='nix-command flakes'
+# Home Manager's gpg-agent job, once a switch has loaded it.
+hm_agent=gui/$(id -u)/org.nix-community.home.gpg-agent
 
 say() { printf 'bootstrap: %s: %s\n' "$1" "$2"; }
 die() {
@@ -45,11 +47,17 @@ tmp=$(mktemp -d) || die args "no temporary directory"
 started_agent=
 finished=
 
-# 10. Handover, also when a step failed: stop the agent this run started.
+# 10. Handover, also when a step failed: stop the agent this run started, then start Home Manager's if a
+# switch loaded it (its job runs the agent as a child, so launchd does not restart it by itself).
 handover() {
   if [ -n "$started_agent" ]; then
     gpgconf --kill gpg-agent
-    say handover "stopped the temporary agent; Home Manager's starts within 10 seconds and asks for the PIN again"
+    if launchctl print "$hm_agent" >/dev/null 2>&1; then
+      launchctl kickstart -k "$hm_agent"
+      say handover "stopped the temporary agent and started Home Manager's; it asks for the PIN on its next use"
+    else
+      say handover "stopped the temporary agent"
+    fi
   fi
   rm -rf "$tmp"
   if [ -n "$finished" ]; then
@@ -88,9 +96,9 @@ export PATH
 pinentry=$(command -v pinentry-mac) || die tools "no pinentry-mac"
 
 # 4. The YubiKey.
-card_fpr=$(gpg --card-status --with-colons 2>/dev/null | awk -F: '$1 == "fpr" { print $4 }')
+card_fpr=$(gpg --card-status --with-colons 2>"$tmp/gpg-err" | awk -F: '$1 == "fpr" { print $4 }')
 if [ "$card_fpr" != "$auth_fpr" ]; then
-  die card "no YubiKey with the authentication key $auth_fpr: plug in the YubiKey and rerun"
+  die card "no YubiKey with the authentication key $auth_fpr: plug in the YubiKey and rerun ($(tr '\n' ' ' <"$tmp/gpg-err"))"
 fi
 say card "the YubiKey is plugged in"
 
@@ -108,6 +116,9 @@ greets() {
 }
 if greets; then
   say agent "already done"
+elif launchctl print "$hm_agent" >/dev/null 2>&1; then
+  # A switched Mac: never kill Home Manager's agent, launchd would not restart it.
+  die agent "ssh -T git@github.com through Home Manager's gpg-agent did not answer '$greeting': check the YubiKey and its PIN, then rerun"
 else
   say agent "starting a temporary gpg-agent; the YubiKey PIN is asked in a window"
   # gpg's card check starts a plain agent without SSH support: stop it first.
@@ -163,7 +174,7 @@ fi
 if [ -e "$root/run/current-system" ]; then
   say etc "already done"
 else
-  for f in nix/nix.conf shells zshrc bashrc; do
+  for f in nix/nix.conf nix/nix.custom.conf shells zshrc bashrc; do
     p=$root/etc/$f
     if [ -L "$p" ]; then
       case $(readlink "$p") in /etc/static/*) continue ;; esac

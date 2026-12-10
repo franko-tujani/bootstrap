@@ -23,10 +23,10 @@ any point, on a half-done Mac too. A failed step stops the run with its name; re
 7. **clone**: clones `<owner/repo>` to `~/Projects/<repo>` over SSH. An existing clone is fetched and
    fast-forwarded only when it is clean on its default branch; otherwise it is left alone and what is checked
    out is built.
-8. **etc**: before the first switch only, moves `/etc/nix/nix.conf`, `/etc/shells`, `/etc/zshrc` and
-   `/etc/bashrc` to `<file>.before-nix-darwin` (with sudo) unless they are nix-darwin's links.
+8. **etc**: before the first switch only, moves `/etc/nix/nix.conf`, `/etc/nix/nix.custom.conf`, `/etc/shells`,
+   `/etc/zshrc` and `/etc/bashrc` to `<file>.before-nix-darwin` (with sudo) unless they are nix-darwin's links.
 9. **switch**: `nix run .#build-switch -- <host>` in the clone (sudo asks for the password to activate).
-10. **handover**: stops the temporary agent; Home Manager's takes over. What is left is in the repo's README,
+10. **handover**: stops the temporary agent and starts Home Manager's. What is left is in the repo's README,
     "After the bootstrap".
 
 The script holds no secrets: the key fingerprint and GitHub's host key are public. It is tested with stub

@@ -6,7 +6,7 @@
 # shellcheck disable=SC2016
 # Case files: card (gpg's --card-status colon output; none: no card), greets (ssh greets without a new agent),
 # keychain (git's credential fill answers), branch (the clone's checked-out branch), dirty (git status output),
-# switch-rc (build-switch's exit code).
+# switch-rc (build-switch's exit code), hm-agent (Home Manager's gpg-agent job is loaded; a switch loads it).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -42,7 +42,8 @@ stub nix 'case "$*" in
   *" run .#build-switch "*)
     echo "in $PWD" >>"$CASE/calls.log"
     sh -c "$GIT_SSH_COMMAND -T git@github.com" 2>/dev/null || true
-    exit "$(cat "$CASE/switch-rc" 2>/dev/null || echo 0)" ;;
+    [ -f "$CASE/switch-rc" ] && exit "$(cat "$CASE/switch-rc")"
+    touch "$CASE/hm-agent" ;;
   *) echo "unexpected nix call: $*" >&2; exit 1 ;;
 esac'
 stub gpg '[ -f "$CASE/card" ] || { echo "gpg: selecting card failed: No such device" >&2; exit 2; }
@@ -80,6 +81,11 @@ stub git 'case "$*" in
   *) echo "unexpected git call: $*" >&2; exit 1 ;;
 esac'
 stub sudo '"$@"'
+stub launchctl 'case "$*" in
+  "print gui/"*"/org.nix-community.home.gpg-agent") [ -f "$CASE/hm-agent" ] || exit 113 ;;
+  "kickstart -k gui/"*"/org.nix-community.home.gpg-agent") ;;
+  *) echo "unexpected launchctl call: $*" >&2; exit 1 ;;
+esac'
 printf '#!%s\n' "$BASH" >"$tools/pinentry-mac"
 chmod +x "$tools/pinentry-mac"
 
@@ -99,7 +105,10 @@ clone() {
   mkdir -p "$dir/home/Projects/dotfiles"
   echo "${1:-main}" >"$dir/branch"
 }
-switched() { mkdir -p "$dir/root/run/current-system"; }
+switched() {
+  mkdir -p "$dir/root/run/current-system"
+  touch "$dir/hm-agent"
+}
 keychain() { printf 'protocol=https\nhost=github.com\nusername=franko-tujani\npassword=secret\n' >"$dir/keychain"; }
 
 # run [ARGS...]: runs bootstrap on the case with acme/dotfiles myhost, or ARGS; sets rc, out, err, calls.
@@ -121,8 +130,8 @@ ok() { [[ $rc -eq 0 ]] || fail "$1" "exit $rc: $err"; }
 # before NAME A B: the first call matching A comes before the last matching B.
 before() {
   local a b
-  a=$(grep -nE "$2" <<<"$calls" | head -1 | cut -d: -f1)
-  b=$(grep -nE "$3" <<<"$calls" | tail -1 | cut -d: -f1)
+  a=$(grep -nE "$2" <<<"$calls" | head -1 | cut -d: -f1 || true)
+  b=$(grep -nE "$3" <<<"$calls" | tail -1 | cut -d: -f1 || true)
   [[ -n $a && -n $b && $a -lt $b ]] || fail "$1" "'$2' not before '$3' in: $calls"
 }
 
@@ -149,6 +158,7 @@ test_all_done() {
   hasnt all_done '^gh '
   hasnt all_done '^sudo '
   hasnt all_done '^gpgconf --kill'
+  hasnt all_done '^launchctl kickstart'
   has all_done '^git -C .*/home/Projects/dotfiles fetch'
   has all_done '^git -C .*/home/Projects/dotfiles merge --ff-only origin/main'
   has all_done "^nix --extra-experimental-features nix-command flakes run .#build-switch -- myhost$"
@@ -162,6 +172,8 @@ test_half_done_laptop() {
   lix
   clone
   echo plain >"$dir/root/etc/shells"
+  mkdir -p "$dir/root/etc/nix"
+  echo plain >"$dir/root/etc/nix/nix.custom.conf"
   mkdir -p "$dir/root/etc/static"
   ln -s /etc/static/zshrc "$dir/root/etc/zshrc"
   run
@@ -184,6 +196,11 @@ test_half_done_laptop() {
   before half_done_laptop 'run .#build-switch' '^gpgconf --kill gpg-agent$'
   [[ $(grep -c '^gpgconf --kill gpg-agent' <<<"$calls") -eq 2 ]] || fail half_done_laptop "agent not stopped after the switch: $calls"
   [[ ! -e $dir/agent ]] || fail half_done_laptop "temporary agent left running"
+  has half_done_laptop "^sudo mv $dir/root/etc/nix/nix.custom.conf $dir/root/etc/nix/nix.custom.conf.before-nix-darwin$"
+  # The switch loaded Home Manager's agent job: it is started once the temporary agent is gone.
+  before half_done_laptop '^gpgconf --kill gpg-agent$' '^launchctl kickstart -k gui/[0-9]+/org.nix-community.home.gpg-agent$'
+  [[ $(grep -c '^launchctl kickstart' <<<"$calls" || true) -eq 1 ]] || fail half_done_laptop "kickstarts: $calls"
+  [[ $out == *"started Home Manager's"* ]] || fail half_done_laptop "no handover to Home Manager's agent in: $out"
 }
 
 test_fresh_mac() {
@@ -230,6 +247,7 @@ no_card() {
   run
   [[ $rc -eq 1 ]] || fail "$1" "exit $rc"
   [[ $err == *"bootstrap: card:"*YubiKey* ]] || fail "$1" "stderr '$err'"
+  [[ -z ${2:-} || $err == *"$2"* ]] || fail "$1" "no gpg reason '$2' in stderr '$err'"
   hasnt "$1" '^git clone'
   hasnt "$1" '^gh '
   hasnt "$1" 'build-switch'
@@ -239,7 +257,7 @@ test_card_missing() {
   setup card_missing
   lix
   rm "$dir/card"
-  no_card card_missing
+  no_card card_missing "selecting card failed: No such device"
 }
 
 test_card_wrong() {
@@ -260,12 +278,13 @@ test_switch_fails() {
   lix
   keychain
   clone
-  switched
   echo 1 >"$dir/switch-rc"
   run
   [[ $rc -eq 1 ]] || fail switch_fails "exit $rc"
   [[ $err == *"bootstrap: switch:"* ]] || fail switch_fails "stderr '$err'"
   [[ $out != *"After the bootstrap"* ]] || fail switch_fails "says done: $out"
+  [[ $out != *"Home Manager"* ]] || fail switch_fails "hands over to an agent that is not there: $out"
+  hasnt switch_fails '^launchctl kickstart' 
   before switch_fails 'run .#build-switch' '^gpgconf --kill gpg-agent$'
   [[ ! -e $dir/agent ]] || fail switch_fails "temporary agent left running"
 }
@@ -273,6 +292,22 @@ test_switch_fails() {
 test_nothing_in_ssh() {
   test_half_done_laptop nothing_in_ssh
   [[ ! -e $dir/home/.ssh ]] || fail nothing_in_ssh "$dir/home/.ssh exists"
+}
+
+# On a switched Mac whose SSH fails (a cancelled PIN window), Home Manager's agent is never killed: launchd
+# would not restart it.
+test_hm_agent_no_greet() {
+  setup hm_agent_no_greet
+  lix
+  keychain
+  clone
+  switched
+  run
+  [[ $rc -eq 1 && $err == *"bootstrap: agent:"*"Home Manager"* ]] || fail hm_agent_no_greet "exit $rc, stderr '$err'"
+  hasnt hm_agent_no_greet '^gpgconf --kill'
+  hasnt hm_agent_no_greet '^gpg-agent '
+  hasnt hm_agent_no_greet '^launchctl kickstart'
+  hasnt hm_agent_no_greet 'build-switch'
 }
 
 # A backup from an earlier run is never overwritten: the run stops instead.
@@ -291,7 +326,7 @@ test_etc_backup_exists() {
 }
 
 for t in usage all_done half_done_laptop fresh_mac clone_dirty clone_other_branch card_missing card_wrong \
-  no_gitconfig_left switch_fails nothing_in_ssh etc_backup_exists; do
+  no_gitconfig_left switch_fails nothing_in_ssh hm_agent_no_greet etc_backup_exists; do
   before_failures=$failures
   "test_$t"
   [[ $failures -ne $before_failures ]] || echo "ok $t"
