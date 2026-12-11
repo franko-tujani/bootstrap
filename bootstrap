@@ -1,10 +1,11 @@
 #!/bin/sh
 # A fresh Mac from the YubiKey and one command:
-#   sh -c "$(curl -fsSL https://raw.githubusercontent.com/franko-tujani/bootstrap/main/bootstrap)" bootstrap <owner/repo> <host>
+#   sh -c "$(curl -fsSL https://raw.githubusercontent.com/franko-tujani/bootstrap/main/bootstrap)" bootstrap <owner/repo> <host> [<gh-scopes>]
 # Installs Lix, checks the YubiKey, starts a temporary gpg-agent for SSH, stores a GitHub credential in the
 # keychain, clones or updates ~/Projects/<repo>, moves aside the /etc files nix-darwin's first activation stops
 # on, runs the repo's build-switch for <host>, and stops the agent. Each step skips itself when it is done, so
 # the command can be run again at any point. Nothing is written to ~/.ssh or ~/.gitconfig.
+# <gh-scopes> (comma-separated, e.g. read:packages) are the scopes gh's login asks for beyond its defaults.
 # BOOTSTRAP_ROOT (tests only) prefixes the absolute paths the script looks at.
 set -u
 
@@ -26,11 +27,14 @@ die() {
 
 # 1. Arguments.
 usage() {
-  echo "usage: bootstrap <owner/repo> <host>" >&2
+  echo "usage: bootstrap <owner/repo> <host> [<gh-scopes>]" >&2
   exit 2
 }
-[ $# -eq 2 ] || usage
-repo=$1 host=$2
+[ $# -eq 2 ] || [ $# -eq 3 ] || usage
+repo=$1 host=$2 scopes=${3-}
+[ $# -eq 2 ] || case $scopes in
+  '' | *[!A-Za-z0-9:,_-]*) usage ;;
+esac
 case $repo in
   */*/* | /* | */ | *[!A-Za-z0-9._/-]*) usage ;;
   */*) ;;
@@ -140,7 +144,9 @@ if has_credential; then
 else
   say credential "gh auth login: pick the account this Mac uses"
   # Whatever gh offers to write to git's global config goes to a throwaway file.
-  GIT_CONFIG_GLOBAL=$tmp/gitconfig gh auth login --hostname github.com --git-protocol https --web --skip-ssh-key ||
+  # $scopes holds no spaces (the args step checks it), so this adds `--scopes <scopes>` or nothing.
+  GIT_CONFIG_GLOBAL=$tmp/gitconfig gh auth login --hostname github.com --git-protocol https --web --skip-ssh-key \
+    ${scopes:+--scopes "$scopes"} ||
     die credential "gh auth login failed"
   user=$(gh api user --jq .login) || die credential "gh api user failed"
   token=$(gh auth token) || die credential "gh auth token failed"
