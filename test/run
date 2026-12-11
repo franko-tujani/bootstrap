@@ -137,7 +137,7 @@ before() {
 
 test_usage() {
   setup usage
-  for args in "" "a/b" "a/b c d" "nodash c" "a/b/c d"; do
+  for args in "" "a/b" "a/b c d e" "a/b c bad;scope""nodash c" "a/b/c d"; do
     # shellcheck disable=SC2086
     run_args $args
     [[ $rc -eq 2 && $err == *usage:* ]] || fail usage "args '$args': exit $rc, stderr '$err'"
@@ -212,6 +212,14 @@ test_fresh_mac() {
   has fresh_mac "^git clone git@github.com:acme/dotfiles.git $dir/home/Projects/dotfiles$"
   hasnt fresh_mac ' fetch'
   has fresh_mac 'run .#build-switch -- myhost'
+}
+
+test_gh_scopes() {
+  setup gh_scopes
+  run acme/dotfiles myhost read:packages,read:org
+  ok gh_scopes
+  has gh_scopes '^gh auth login --hostname github.com --git-protocol https --web --skip-ssh-key --scopes read:packages,read:org$'
+  has gh_scopes 'run .#build-switch -- myhost'
 }
 
 test_clone_dirty() {
@@ -325,7 +333,7 @@ test_etc_backup_exists() {
   hasnt etc_backup_exists 'build-switch'
 }
 
-for t in usage all_done half_done_laptop fresh_mac clone_dirty clone_other_branch card_missing card_wrong \
+for t in usage all_done half_done_laptop fresh_mac gh_scopes clone_dirty clone_other_branch card_missing card_wrong \
   no_gitconfig_left switch_fails nothing_in_ssh hm_agent_no_greet etc_backup_exists; do
   before_failures=$failures
   "test_$t"
